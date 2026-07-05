@@ -10,6 +10,8 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { homedir } from "node:os";
+import { resolve as resolvePath, isAbsolute } from "node:path";
+import { existsSync } from "node:fs";
 
 const exec = promisify(execFile);
 const VOLC = process.env.VOLC_CLI_PATH || `${homedir()}/.volc/bin/volc`;
@@ -46,7 +48,17 @@ async function parseJsonOutput(args, opts) {
 // --- Tool implementations ---
 
 async function submitTask(yamlPath) {
-  const output = await volc(["ml_task", "submit", "-c", yamlPath], { timeout: 60000 });
+  // The MCP server's cwd is NOT the caller's cwd, so a RELATIVE yamlPath fails
+  // silently as "file not found" -> volc exits non-zero -> false failure. Resolve
+  // against cwd and validate existence, returning a clear, actionable error.
+  const abs = isAbsolute(yamlPath) ? yamlPath : resolvePath(process.cwd(), yamlPath);
+  if (!existsSync(abs)) {
+    return {
+      error: `YAML not found: ${abs}`,
+      hint: "mlp_submit_task resolves relative paths against the MCP server's cwd, not yours. Pass an ABSOLUTE yamlPath.",
+    };
+  }
+  const output = await volc(["ml_task", "submit", "-c", abs], { timeout: 60000 });
   return { output };
 }
 
@@ -60,21 +72,22 @@ async function listTasks({ status, name, limit, offset }) {
 }
 
 async function getTask(taskId) {
-  // `volc ml_task get` opens an interactive TUI, so we emulate it
-  // by listing with all statuses and filtering by task ID
+  // `volc ml_task get` opens an interactive TUI, so we emulate it by listing.
+  // NOTE: the CLI `-n` flag filters by JobName ONLY (not JobId), so passing a
+  // task ID to `-n` matches nothing. Instead list recent tasks across all
+  // statuses and filter by JobId in JS.
   const args = [
     "ml_task", "list",
     "-s", "Queue,Staging,Running,Killing,Success,Failed,Killed,Initialized",
-    "-n", taskId,
     "-o", "json",
-    "--limit", "1",
+    "--limit", "200",
   ];
   const result = await parseJsonOutput(args);
-  // result is an array; return the first match or indicate not found
-  if (Array.isArray(result) && result.length > 0) {
-    return result[0];
+  if (Array.isArray(result)) {
+    const t = result.find((x) => x.JobId === taskId || x.Id === taskId);
+    if (t) return t;
   }
-  return { error: "Task not found", taskId };
+  return { error: "Task not found", taskId, note: "Not in the 200 most-recent tasks; older tasks may need a name filter via mlp_list_tasks." };
 }
 
 async function listInstances(taskId) {
@@ -298,14 +311,13 @@ async function createCustomTask({ name, imageUrl, imageType, entrypointPath, fra
 }
 
 async function stopCustomTask(taskId) {
-  try {
-    return await mlpApiCall("StopCustomTask", { Id: taskId });
-  } catch {
-    return {
-      note: "StopCustomTask not available via volc CLI. Use vc_call tool.",
-      example: `vc_call({ service: "ml_platform", action: "StopCustomTask", params: { Id: "${taskId}" }, version: "${OPENAPI_VERSION}" })`,
-    };
-  }
+  // NOTE: `volc ml_platform <Action>` is NOT a valid volc subcommand (volc only
+  // has ml_task / ml_model / ml_image / ml_service / ml_devinstance), so the old
+  // mlpApiCall("StopCustomTask") path just printed CLI help and returned it as a
+  // false success. Stopping is fully covered by the working CLI `ml_task cancel`,
+  // so delegate to it (identical effect to mlp_cancel_task).
+  const output = await volc(["ml_task", "cancel", "-i", taskId]);
+  return { success: true, taskId, output, note: "Stopped via `volc ml_task cancel` (StopCustomTask OpenAPI path is unavailable in this volc CLI)." };
 }
 
 // --- Diagnostics (可观测) ---
@@ -438,7 +450,7 @@ async function listVepfsPermissions({ vepfsIds, azs, directories, limit, offset,
 export const tools = [
   {
     name: "mlp_submit_task",
-    description: "Submit a training task to Volcengine ML Platform using a YAML config file",
+    description: "Submit a training task to Volcengine ML Platform using a YAML config file. Pass an ABSOLUTE yamlPath — relative paths resolve against the MCP server's cwd (not the caller's) and fail as file-not-found.",
     inputSchema: {
       type: "object",
       properties: {
@@ -748,8 +760,9 @@ export const tools = [
   {
     name: "mlp_stop_task",
     description:
-      "Stop (gracefully cancel) a submitted custom task via the OpenAPI. " +
-      "Different from mlp_cancel_task which uses the CLI. This calls StopCustomTask API directly.",
+      "Stop (cancel) a submitted custom task. Delegates to the working CLI " +
+      "`volc ml_task cancel` (identical to mlp_cancel_task); the StopCustomTask " +
+      "OpenAPI path is unavailable in this volc CLI.",
     inputSchema: {
       type: "object",
       properties: {
